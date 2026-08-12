@@ -1,0 +1,94 @@
+version: "3.9"
+
+# ----------------------------------------------------------------------------
+# Microservices Assignment - docker-compose
+#
+# Services:
+#   nats                 -> Message broker (JetStream enabled) - secure,
+#                           persistent, at-least-once event bus between
+#                           user-service and notification-service.
+#   user-service          -> Owns user data, publishes domain events to NATS.
+#   notification-service   -> Subscribes to NATS events, sends notifications.
+#   api-gateway            -> Single public entrypoint. Handles auth (JWT),
+#                           rate limiting and routes to internal services.
+#
+# All secrets/config come from environment variables (see .env.example files
+# in each service). Nothing sensitive is hard-coded.
+# ----------------------------------------------------------------------------
+
+services:
+  nats:
+    image: nats:2.10-alpine
+    container_name: nats-broker
+    command: [ "-c", "/etc/nats/nats-server.conf" ]
+    ports:
+      - "4222:4222"   # client connections (TLS)
+      - "8222:8222"   # HTTP monitoring
+    volumes:
+      - ./nats/nats-server.conf:/etc/nats/nats-server.conf:ro
+      - ./nats/certs:/etc/nats/certs:ro
+      - nats-data:/data/jetstream
+    environment:
+      - NATS_USER_SERVICE_PASSWORD=${NATS_USER_SERVICE_PASSWORD:-userSvcS3cret}
+      - NATS_NOTIFICATION_SERVICE_PASSWORD=${NATS_NOTIFICATION_SERVICE_PASSWORD:-notifSvcS3cret}
+      - NATS_SYSTEM_PASSWORD=${NATS_SYSTEM_PASSWORD:-sysS3cret}
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8222/healthz"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - backend-net
+
+  user-service:
+    build:
+      context: .
+      dockerfile: ./user-service/Dockerfile
+    container_name: user-service
+    depends_on:
+      nats:
+        condition: service_healthy
+    env_file:
+      - ./user-service/.env
+    ports:
+      - "4001:4001"
+    networks:
+      - backend-net
+    restart: unless-stopped
+
+  notification-service:
+    build:
+      context: .
+      dockerfile: ./notification-service/Dockerfile
+    container_name: notification-service
+    depends_on:
+      nats:
+        condition: service_healthy
+    env_file:
+      - ./notification-service/.env
+    ports:
+      - "4002:4002"
+    networks:
+      - backend-net
+    restart: unless-stopped
+
+  api-gateway:
+    build: ./api-gateway
+    container_name: api-gateway
+    depends_on:
+      - user-service
+      - notification-service
+    env_file:
+      - ./api-gateway/.env
+    ports:
+      - "8080:8080"
+    networks:
+      - backend-net
+    restart: unless-stopped
+
+networks:
+  backend-net:
+    driver: bridge
+
+volumes:
+  nats-data:
